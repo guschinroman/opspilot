@@ -1,0 +1,14 @@
+bin/
+obj/
+*.db
+*.db-shm
+*.db-wal
+.env
+__pycache__/
+.pytest_cache/
+.venv/
+.vs/
+.idea/
+TestResults/
+evals/results/
+docker-compose.override.yml

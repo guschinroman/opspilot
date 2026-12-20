@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpsPilot: multi-agent incident triage</title>
+<style>
+  :root { color-scheme: light dark; --b: #8884; --ok: #2a7; --bad: #d44; --wait: #c90; }
+  * { box-sizing: border-box }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 1040px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { margin: 0 } h2 { font-size: 1.05rem; margin: 1.4rem 0 .5rem } .muted { opacity: .7 }
+  form { display: grid; gap: .5rem; grid-template-columns: 2fr 1fr 1fr; margin: 1rem 0; }
+  form textarea, form .wide { grid-column: 1 / -1 }
+  input, textarea, select, button { font: inherit; padding: .45rem; border: 1px solid var(--b); border-radius: 6px; background: transparent; color: inherit }
+  button { cursor: pointer } button.primary { background: #3b6fd8; color: #fff; border-color: #3b6fd8 }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem } @media (max-width: 800px) { .grid { grid-template-columns: 1fr } }
+  ol.timeline { list-style: none; padding: 0; margin: 0 }
+  ol.timeline li { border-left: 3px solid var(--b); padding: .2rem 0 .5rem .8rem }
+  li.ok { border-color: var(--ok) } li.bad { border-color: var(--bad) } li.wait { border-color: var(--wait) }
+  .agent { font-weight: 600 } .tag { font-size: 12px; border: 1px solid var(--b); border-radius: 999px; padding: 0 .5rem; margin-left: .3rem }
+  .action { border: 1px solid var(--b); border-radius: 8px; padding: .5rem .7rem; margin-bottom: .5rem }
+  .action.high { border-color: var(--bad) } code { font-size: 13px; word-break: break-all }
+  .gate button { margin: .3rem .3rem 0 0; padding: .2rem .7rem }
+  pre { white-space: pre-wrap; border: 1px solid var(--b); border-radius: 6px; padding: 1rem; font-size: 13px }
+  #status { font-weight: 600 }
+</style>
+</head>
+<body>
+<h1>OpsPilot</h1>
+<p class="muted">Five AI agents triage an incident: Planner, Researcher (RAG over runbooks), Investigator (live data through MCP tools),
+Responder and Reviewer. The .NET orchestrator runs the workflow, keeps the audit trail and asks a human before risky actions.</p>
+
+<form id="f">
+  <select id="preset" class="wide" aria-label="Example incidents"></select>
+  <input name="title" placeholder="Title" required class="wide">
+  <textarea name="description" rows="3" required placeholder="What is happening?"></textarea>
+  <input name="service" placeholder="Service (optional)">
+  <select name="severity"><option>low</option><option>medium</option><option>high</option><option>critical</option></select>
+  <button class="primary">Start triage</button>
+</form>
+
+<div>Status: <span id="status" class="muted">idle</span></div>
+<div class="grid">
+  <section>
+    <h2>Agents at work</h2>
+    <ol id="timeline" class="timeline"></ol>
+    <h2 id="evidence-title" hidden>Evidence from live data</h2>
+    <ul id="evidence"></ul>
+  </section>
+  <section>
+    <h2 id="plan-title" hidden>Action plan</h2>
+    <div id="cause"></div>
+    <div id="actions"></div>
+  </section>
+</div>
+<details id="report-box" hidden><summary>Markdown report</summary><pre id="report"></pre></details>
+
+<script>
+const presets = [
+  ["Orders queue keeps growing", "RabbitMQ queue order-events has 250k ready messages since the 14:05 release. Consumers are connected but the ack rate is near zero.", "order-processor", "high"],
+  ["Checkout returns 502", "The gateway shows 8% 502 errors for checkout, upstream timed out. Connection pool timeouts in the API logs. Did the last release break it?", "checkout-api", "critical"],
+  ["Search pods keep restarting", "search-api containers restart every 20 minutes with exit code 137, memory grows steadily.", "search-api", "high"],
+  ["Report exports failing", "Exports fail with No space left on device on the reports worker.", "reports-worker", "medium"],
+  ["Certificate expires soon", "Monitoring warns that the TLS certificate of shop.example.com expires in 2 days; renewal failed.", "web-gateway", "high"],
+  ["Billing API is slow", "Invoice endpoints p95 jumped to 2 seconds after today's release, CPU is at 96%.", "billing-api", "high"],
+];
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const form = $("f");
+presets.forEach((p, i) => $("preset").append(new Option(`Example: ${p[0]}`, i)));
+const fill = i => { const [t, d, s, sev] = presets[i]; form.title.value = t; form.description.value = d; form.service.value = s; form.severity.value = sev; };
+$("preset").onchange = e => fill(e.target.value); fill(0);
+
+let source;
+form.onsubmit = async e => {
+  e.preventDefault();
+  const res = await fetch("/api/incidents", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.fromEntries(new FormData(form))) });
+  if (!res.ok) { $("status").textContent = "error: " + await res.text(); return; }
+  watch((await res.json()).id);
+};
+
+function watch(id) {
+  source?.close();
+  ["timeline", "evidence", "cause", "actions"].forEach(x => $(x).replaceChildren());
+  ["evidence-title", "plan-title", "report-box"].forEach(x => $(x).hidden = true);
+  source = new EventSource(`/api/incidents/${id}/events`);
+  source.addEventListener("snapshot", e => { const run = JSON.parse(e.data); run.steps.forEach(s => addStep({ agent: s.agent, revision: s.revision, duration_ms: s.duration_ms, ok: s.succeeded })); setStatus(run.status); if (run.final_proposal) render(id); });
+  source.addEventListener("status", e => { const { status } = JSON.parse(e.data); setStatus(status); if (["awaiting_approval", "completed", "needs_human_review", "failed"].includes(status)) render(id); });
+  source.addEventListener("step_completed", e => addStep(JSON.parse(e.data)));
+  source.addEventListener("approval_decided", () => render(id));
+}
+
+function setStatus(s) { $("status").textContent = s.replaceAll("_", " "); if (["completed", "needs_human_review", "failed"].includes(s)) source?.close(); }
+
+function addStep(s) {
+  const summary = s.summary ?? "";
+  const sentBack = s.agent === "reviewer" && summary.startsWith("Sent back");
+  const li = el("li", s.ok === false ? "bad" : sentBack ? "wait" : "ok");
+  li.append(el("span", "agent", s.agent), el("span", "tag", `${s.duration_ms} ms`));
+  if (s.revision) li.append(el("span", "tag", `revision ${s.revision}`));
+  if (summary) li.append(el("div", "muted", summary));
+  $("timeline").append(li);
+}
+
+async function render(id) {
+  const run = await (await fetch(`/api/incidents/${id}`)).json();
+  const inv = run.investigation;
+  $("evidence").replaceChildren();
+  if (inv && !inv.skipped) {
+    $("evidence-title").hidden = false;
+    inv.evidence.forEach(ev => $("evidence").append(el("li", null, ev.observation)));
+    inv.ruled_out.forEach(r => $("evidence").append(el("li", "muted", `Ruled out ${r.topic}: ${r.reason}`)));
+  }
+  const p = run.final_proposal;
+  if (!p) return;
+  $("plan-title").hidden = false;
+  $("cause").replaceChildren(el("p", null, p.root_cause_hypothesis));
+  const gates = Object.fromEntries((run.approvals ?? []).map(a => [a.action_order, a]));
+  $("actions").replaceChildren(...p.actions.map(a => {
+    const box = el("div", `action ${a.risk}`);
+    box.append(el("div", null, `${a.order}. ${a.kind}: ${a.title}`));
+    if (a.risk !== "low") box.firstChild.append(el("span", "tag", `${a.risk} risk`));
+    if (a.command) box.append(el("code", null, a.command));
+    if (a.rollback) box.append(el("div", "muted", `Rollback: ${a.rollback}`));
+    const gate = gates[a.order];
+    if (gate) {
+      const g = el("div", "gate");
+      if (gate.decision === "pending") {
+        const approve = el("button", null, "Approve"), reject = el("button", null, "Reject");
+        approve.onclick = () => decide(id, a.order, "approve");
+        reject.onclick = () => decide(id, a.order, "reject");
+        g.append(approve, reject);
+      } else g.append(el("strong", null, `${gate.decision} by ${gate.decided_by}`));
+      box.append(g);
+    }
+    return box;
+  }));
+  if (["completed", "needs_human_review", "failed"].includes(run.status)) {
+    $("report").textContent = await (await fetch(`/api/incidents/${id}/report`)).text();
+    $("report-box").hidden = false;
+  }
+}
+
+async function decide(id, order, decision) {
+  const comment = decision === "reject" ? prompt("Why? (optional)") ?? undefined : undefined;
+  await fetch(`/api/incidents/${id}/approvals`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ decided_by: "on-call", decisions: [{ action_order: order, decision, comment }] }) });
+  render(id);
+}
+</script>
+</body>
+</html>

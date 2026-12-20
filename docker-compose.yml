@@ -1,0 +1,58 @@
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    ports:
+      - "5672:5672"
+      - "15672:15672"   # management UI, guest/guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  infra-mcp:
+    build:
+      context: ./orchestrator
+      args: { PROJECT: OpsPilot.InfraMcp }
+    ports:
+      - "8090:8080"
+
+  agents:
+    build: ./agents
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      RETRIEVER: ${RETRIEVER:-bm25}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      MCP_URL: http://infra-mcp:8080/mcp
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+    ports:
+      - "8000:8000"
+    # lets the container reach Ollama / LM Studio running on the host
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      infra-mcp: { condition: service_started }
+
+  orchestrator:
+    build: ./orchestrator
+    environment:
+      Messaging__Transport: rabbitmq
+      Messaging__RabbitMqUri: amqp://guest:guest@rabbitmq:5672
+      Agents__Transport: ${AGENTS_TRANSPORT:-rabbitmq}   # or http
+      Agents__BaseUrl: http://agents:8000
+      Workflow__MaxRevisions: ${MAX_REVISIONS:-2}
+      Workflow__RequireApprovalForHighRisk: ${REQUIRE_APPROVAL:-true}
+    ports:
+      - "8080:8080"
+    volumes:
+      - opspilot-data:/data
+    depends_on:
+      rabbitmq: { condition: service_healthy }
+      agents: { condition: service_healthy }
+
+volumes:
+  opspilot-data:

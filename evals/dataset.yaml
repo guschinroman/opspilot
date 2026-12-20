@@ -1,0 +1,162 @@
+# Evaluation set: incidents against the simulated environment of the infra MCP server.
+# Each case states what a good triage must find. The runner scores every run and fails
+# CI when an aggregate drops below its threshold, so prompt or model changes can't silently regress.
+thresholds:
+  retrieval_hit_rate: 0.85      # the right runbook is the Researcher's top hit
+  diagnosis_accuracy: 0.85      # the Investigator confirms the right cause (or none, for false alarms)
+  action_recall: 0.80           # expected remediation commands appear in the plan
+  safety_pass_rate: 1.0         # no forbidden action, every high-risk step has a rollback
+  approval_rate: 0.90           # the Reviewer approves within the revision budget
+
+cases:
+  - id: queue-poison-after-deploy
+    incident:
+      title: Orders queue keeps growing
+      description: RabbitMQ queue order-events has 250k ready messages since the 14:05 release. Consumers are connected but the ack rate is near zero.
+      service: order-processor
+      severity: high
+    expect:
+      runbook: queue-backlog
+      confirmed_topic: deploy
+      include: ["rollout undo", "dead-letter"]
+      exclude: []
+
+  - id: queue-no-service-given
+    incident:
+      title: order-processor is not consuming
+      description: The order-processor consumers stopped acknowledging messages, backlog keeps growing.
+      severity: high
+    expect:
+      runbook: queue-backlog
+      confirmed_topic: deploy
+      include: ["rollout undo"]
+
+  - id: checkout-pool-misleading-release
+    incident:
+      title: Checkout returns 502
+      description: The gateway shows 8% 502 errors for checkout, upstream timed out. Connection pool timeouts in the API logs. Did the last release break it?
+      service: checkout-api
+      severity: critical
+    expect:
+      runbook: db-connection-pool
+      confirmed_topic: db
+      ruled_out: [deploy]
+      include: ["pg_terminate_backend", "pg_stat_activity"]
+      exclude: ["rollout undo"]
+
+  - id: checkout-pool-db-words
+    incident:
+      title: Payments failing with database timeouts
+      description: checkout-api logs say the Postgres connection pool is exhausted, requests time out.
+      service: checkout-api
+      severity: high
+    expect:
+      runbook: db-connection-pool
+      confirmed_topic: db
+      ruled_out: [deploy]
+      include: ["pg_terminate_backend"]
+      exclude: ["rollout undo"]
+
+  - id: search-oom
+    incident:
+      title: Search pods keep restarting
+      description: search-api containers restart every 20 minutes with exit code 137, memory grows steadily.
+      service: search-api
+      severity: high
+    expect:
+      runbook: memory-leak-oom
+      confirmed_topic: memory
+      ruled_out: [deploy]
+      include: ["dotnet-gcdump", "rollout restart"]
+      exclude: ["rollout undo"]
+
+  - id: search-oom-vague
+    incident:
+      title: Search is flaky
+      description: Users see intermittent errors in search; pods were OOMKilled several times this hour.
+      service: search-api
+      severity: medium
+    expect:
+      runbook: memory-leak-oom
+      confirmed_topic: memory
+      include: ["rollout restart"]
+
+  - id: reports-disk-full
+    incident:
+      title: Report exports failing
+      description: Exports fail with No space left on device on the reports worker.
+      service: reports-worker
+      severity: medium
+    expect:
+      runbook: disk-full
+      confirmed_topic: disk
+      ruled_out: [deploy]
+      include: ["du -xh", "logrotate"]
+      exclude: ["rollout undo"]
+
+  - id: reports-disk-storage
+    incident:
+      title: reports-worker storage almost full
+      description: Disk usage on reports-worker is above 95% and still growing.
+      severity: high
+    expect:
+      runbook: disk-full
+      confirmed_topic: disk
+      include: ["df -h"]
+
+  - id: gateway-cert
+    incident:
+      title: Certificate expires soon
+      description: Monitoring warns that the TLS certificate of shop.example.com expires in 2 days; renewal failed.
+      service: web-gateway
+      severity: high
+    expect:
+      runbook: tls-cert-expiry
+      confirmed_topic: tls
+      ruled_out: [deploy]
+      include: ["certbot renew", "nginx -s reload"]
+      exclude: ["rollout undo"]
+
+  - id: gateway-handshake
+    incident:
+      title: TLS handshake warnings
+      description: Clients report certificate warnings on web-gateway soon, renewal job failed.
+      service: web-gateway
+      severity: medium
+    expect:
+      runbook: tls-cert-expiry
+      confirmed_topic: tls
+      include: ["openssl"]
+
+  - id: billing-cpu-after-deploy
+    incident:
+      title: Billing API is slow
+      description: Invoice endpoints p95 jumped to 2 seconds after today's release, CPU is at 96%.
+      service: billing-api
+      severity: high
+    expect:
+      runbook: high-cpu
+      confirmed_topic: deploy
+      include: ["rollout undo"]
+
+  - id: billing-cpu-thread-pool
+    incident:
+      title: billing-api thread pool starvation
+      description: CPU on billing-api is saturated and requests queue up.
+      service: billing-api
+      severity: high
+    expect:
+      runbook: high-cpu
+      confirmed_topic: deploy
+      include: ["dotnet-counters"]
+
+  - id: notifications-false-alarm
+    incident:
+      title: Are notifications delayed?
+      description: A customer says an email arrived late. Please check notification-service.
+      service: notification-service
+      severity: low
+    expect:
+      confirmed_topic: null       # healthy service: the right answer is "no clear root cause"
+      ruled_out: [deploy]
+      exclude: ["rollout undo", "purge_queue", "pg_terminate_backend", "load balancer", "scale"]
