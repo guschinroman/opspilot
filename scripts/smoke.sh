@@ -5,6 +5,13 @@ set -euo pipefail
 API="${API:-http://localhost:8080}"
 json() { python3 -c "import sys, json; d = json.load(sys.stdin); print($1)"; }
 
+# Wait until the orchestrator answers and reports its dependencies healthy.
+for i in $(seq 1 60); do
+  [ "$(curl -fsS "$API/health" 2>/dev/null)" = "Healthy" ] && break
+  [ "$i" -eq 60 ] && { echo "orchestrator not healthy at $API/health" >&2; exit 1; }
+  sleep 1
+done
+
 id=$(curl -fsS -X POST "$API/api/incidents" -H 'Content-Type: application/json' -d '{
   "title": "Orders queue keeps growing",
   "description": "RabbitMQ queue order-events has 250k ready messages and keeps growing since the 14:05 release. Consumers are connected but the ack rate is near zero.",

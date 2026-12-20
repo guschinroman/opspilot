@@ -16,6 +16,11 @@ services:
       args: { PROJECT: OpsPilot.InfraMcp }
     ports:
       - "8090:8080"
+    healthcheck:   # the aspnet image has no curl: plain HTTP over bash /dev/tcp
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ok <&3"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
 
   agents:
     build: ./agents
@@ -35,7 +40,7 @@ services:
       - "host.docker.internal:host-gateway"
     depends_on:
       rabbitmq: { condition: service_healthy }
-      infra-mcp: { condition: service_started }
+      infra-mcp: { condition: service_healthy }
 
   orchestrator:
     build: ./orchestrator
@@ -50,9 +55,15 @@ services:
       - "8080:8080"
     volumes:
       - opspilot-data:/data
+    healthcheck:   # Healthy only when the DB and RabbitMQ checks pass
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q Healthy <&3"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
     depends_on:
       rabbitmq: { condition: service_healthy }
       agents: { condition: service_healthy }
+      infra-mcp: { condition: service_healthy }
 
 volumes:
   opspilot-data:
